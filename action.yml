@@ -1,12 +1,12 @@
 name: 'Dexmond Security Gate'
-description: 'Zero-trust PR & CI security gate: 62-detector DLP secret scanner + PostgreSQL/Supabase SQL-Alpha v2 auditor with SARIF 2.1.0 & PR annotations.'
+description: 'Zero-trust PR & CI security gate v1.1: 62-detector DLP secret scanner + 17-CWE static code review + SQL-Alpha RLS auditor + Sentinel firewall policy audit with SARIF 2.1.0 & PR annotations.'
 author: 'Dexmond Technologies Ltd'
 branding:
   icon: 'shield'
   color: 'blue'
 inputs:
   api_key:
-    description: 'Dexmond dx_live_... API key (recommend scoping to shield.*,sqlalpha.*). Omit only when demo_mode is true.'
+    description: 'Dexmond dx_live_... API key (recommend scoping to shield.*,sqlalpha.*,ai.*,sentinel.*). Omit only when demo_mode is true.'
     required: false
     default: ''
   api_base:
@@ -17,8 +17,16 @@ inputs:
     description: 'Comma-separated file paths or directories to scan'
     required: false
     default: '.'
+  enable_cwe_review:
+    description: 'Run 17-CWE static code security review (ai.security_review) on .js/.mjs/.ts/.tsx/.py/.php source files'
+    required: false
+    default: 'true'
+  enable_firewall_audit:
+    description: 'Run Sentinel 2.0 firewall policy audit (sentinel.policy_compile) on JSON policy files containing a rules[] array'
+    required: false
+    default: 'false'
   fail_on_findings:
-    description: 'Fail the workflow if secrets or critical SQL flaws are detected'
+    description: 'Fail the workflow if secrets, CWE vulnerabilities, or critical SQL/firewall flaws are detected'
     required: false
     default: 'true'
   sarif_output:
@@ -35,7 +43,7 @@ inputs:
     default: 'false'
 outputs:
   total_findings:
-    description: 'Total security & DLP findings detected'
+    description: 'Total security, CWE, SQL, firewall & DLP findings detected'
     value: ${{ steps.gate.outputs.total_findings }}
   sarif_file:
     description: 'Path to generated SARIF 2.1.0 file'
@@ -49,6 +57,8 @@ runs:
         DEXMOND_API_KEY: ${{ inputs.api_key }}
         DEXMOND_API_BASE: ${{ inputs.api_base }}
         DEXMOND_SCAN_PATHS: ${{ inputs.scan_paths }}
+        DEXMOND_ENABLE_CWE_REVIEW: ${{ inputs.enable_cwe_review }}
+        DEXMOND_ENABLE_FIREWALL_AUDIT: ${{ inputs.enable_firewall_audit }}
         DEXMOND_FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings }}
         DEXMOND_SARIF_OUTPUT: ${{ inputs.sarif_output }}
         DEXMOND_GITHUB_TOKEN: ${{ inputs.github_token }}

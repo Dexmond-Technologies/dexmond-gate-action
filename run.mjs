@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 /**
- * Dexmond Security Gate GitHub Action Runner v1.0 (Zero Runtime Dependencies)
- * - Scans source/config/SQL files using Dexmond Shield DLP v2 + SQL-Alpha v2
- * - Emits native GitHub Actions inline diff annotations (::error / ::warning)
+ * Dexmond Security Gate GitHub Action Runner v1.1.0 (Zero Runtime Dependencies)
+ * - Scans source/config/SQL/policy files using:
+ *     1. Dexmond Shield DLP v2 (62 secret/PII detectors)
+ *     2. Agent SQL-Alpha v2 (SQLi + PostgreSQL/Supabase RLS)
+ *     3. Zero-Trust 17-CWE Code Security Review (ai.security_review static mode)
+ *     4. Optional Sentinel 2.0 Firewall Policy Audit (sentinel.policy_compile)
+ * - Emits native GitHub Actions inline diff annotations (::error / ::warning) with line numbers
  * - Writes SARIF 2.1.0 for GitHub Security -> Code Scanning
  * - Optionally upserts a clean PR summary comment when github_token is passed
  */
@@ -13,6 +17,8 @@ import crypto from 'node:crypto';
 const API_KEY = process.env.DEXMOND_API_KEY || '';
 const API_BASE = (process.env.DEXMOND_API_BASE || 'https://dexmond.com').replace(/\/+$/, '');
 const SCAN_PATHS = (process.env.DEXMOND_SCAN_PATHS || '.').split(',').map((s) => s.trim()).filter(Boolean);
+const ENABLE_CWE_REVIEW = (process.env.DEXMOND_ENABLE_CWE_REVIEW || 'true') !== 'false';
+const ENABLE_FIREWALL_AUDIT = (process.env.DEXMOND_ENABLE_FIREWALL_AUDIT || 'false') === 'true';
 const FAIL_ON_FINDINGS = (process.env.DEXMOND_FAIL_ON_FINDINGS || 'true') !== 'false';
 const SARIF_OUTPUT = (process.env.DEXMOND_SARIF_OUTPUT || 'dexmond-gate.sarif').trim();
 const GITHUB_TOKEN = process.env.DEXMOND_GITHUB_TOKEN || '';
@@ -25,6 +31,7 @@ if (!API_KEY && !DEMO_MODE) {
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'vendor', '.venv']);
 const ALLOWED_EXT = new Set(['.js', '.mjs', '.ts', '.tsx', '.py', '.php', '.sql', '.json', '.yml', '.yaml', '.env', '.sh']);
+const CODE_EXT = new Set(['.js', '.mjs', '.ts', '.tsx', '.py', '.php']);
 
 function collectFiles(target, out = []) {
   if (!fs.existsSync(target) || out.length >= 40) return out;
@@ -84,12 +91,15 @@ function buildSarif(findings) {
   const results = [];
   for (const f of findings) {
     if (!rulesMap.has(f.ruleId)) {
+      const tags = ['security', 'dexmond', f.engine];
+      if (f.cwe) tags.push(`external/cwe/${String(f.cwe).toLowerCase()}`);
       rulesMap.set(f.ruleId, {
         id: f.ruleId,
         name: f.ruleId,
-        shortDescription: { text: f.ruleId },
+        shortDescription: { text: f.cwe ? `${f.ruleId} (${f.cwe})` : f.ruleId },
+        help: f.remediation ? { text: f.remediation } : undefined,
         defaultConfiguration: { level: f.severity === 'critical' || f.severity === 'high' ? 'error' : 'warning' },
-        properties: { tags: ['security', 'dexmond', f.engine] },
+        properties: { tags },
       });
     }
     results.push({
@@ -114,7 +124,7 @@ function buildSarif(findings) {
         tool: {
           driver: {
             name: 'Dexmond Security Gate',
-            version: '1.0.0',
+            version: '1.1.0',
             informationUri: 'https://dexmond.com/integrations.html',
             rules: Array.from(rulesMap.values()),
           },
@@ -133,15 +143,15 @@ async function upsertPrComment(summary, findings) {
   if (!prNumber) return;
 
   const marker = '<!-- dexmond-gate-report -->';
-  const rows = findings.slice(0, 20).map((f) => `| \`${f.severity.toUpperCase()}\` | \`${f.file}\` | \`${f.ruleId}\` | ${String(f.message).replace(/\|/g, '\\|')} |`).join('\n');
+  const rows = findings.slice(0, 25).map((f) => `| \`${f.severity.toUpperCase()}\` | \`${f.file}:${f.line || 1}\` | \`${f.ruleId}\` | ${String(f.message).replace(/\|/g, '\\|')} |`).join('\n');
   const body = [
     marker,
-    `### ${summary.total_findings === 0 ? '✅ Dexmond Security Gate: PASS' : `🚨 Dexmond Security Gate: ${summary.total_findings} Finding(s)`}`,
-    `Scanned **${summary.files_scanned}** file(s) using Dexmond Shield DLP v2 + SQL-Alpha v2 (\`${DEMO_MODE ? 'demo_mode' : 'live_api'}\`).`,
+    `### ${summary.total_findings === 0 ? '✅ Dexmond Security Gate v1.1: PASS' : `🚨 Dexmond Security Gate v1.1: ${summary.total_findings} Finding(s)`}`,
+    `Scanned **${summary.files_scanned}** file(s) using Shield DLP v2 + SQL-Alpha v2${ENABLE_CWE_REVIEW ? ' + 17-CWE Code Review' : ''}${ENABLE_FIREWALL_AUDIT ? ' + Sentinel Firewall Audit' : ''} (\`${DEMO_MODE ? 'demo_mode' : 'live_api'}\`).`,
     '',
     findings.length > 0
-      ? `| Severity | File | Rule | Details |\n|---|---|---|---|\n${rows}`
-      : 'No leaked secrets, SQL injection sinks, or missing PostgreSQL RLS policies detected.',
+      ? `| Severity | Location | Rule | Details |\n|---|---|---|---|\n${rows}`
+      : 'No leaked secrets, CWE code vulnerabilities, SQL injection sinks, or missing PostgreSQL RLS policies detected.',
     '',
     '<sub>Powered by [Dexmond Technologies](https://dexmond.com/integrations.html) · [Marketplace Action](https://github.com/Dexmond-Technologies/dexmond-gate-action)</sub>',
   ].join('\n');
@@ -151,7 +161,7 @@ async function upsertPrComment(summary, findings) {
     Authorization: `Bearer ${GITHUB_TOKEN}`,
     Accept: 'application/vnd.github+json',
     'Content-Type': 'application/json',
-    'User-Agent': 'dexmond-gate-action/1.0',
+    'User-Agent': 'dexmond-gate-action/1.1',
   };
   try {
     const listRes = await fetch(`${base}?per_page=50`, { headers });
@@ -178,8 +188,11 @@ async function main() {
   const normalizedFindings = [];
   let dlpHighRiskItems = 0;
   let sqlFailures = 0;
+  let cweFindings = 0;
+  let firewallWarnings = 0;
 
   if (files.length > 0) {
+    // 1. Shield DLP v2
     if (DEMO_MODE) {
       for (const f of files.slice(0, 6)) {
         const res = await dexCall('shield', 'dlp_scan', { text: fs.readFileSync(f, 'utf8').slice(0, 8000), include_pii: false });
@@ -192,6 +205,8 @@ async function main() {
             line: 1,
             ruleId: `DEXMOND_DLP_${item.type || 'SECRET'}`,
             severity: item.severity || 'high',
+            cwe: 'CWE-798',
+            remediation: 'Rotate credential immediately and inject via environment secrets.',
             message: `Secret detected (${item.type || 'credential'}). Rotate immediately and move to secrets manager.`,
           });
         }
@@ -209,12 +224,15 @@ async function main() {
             line: 1,
             ruleId: `DEXMOND_DLP_${f.type || 'SECRET'}`,
             severity: f.severity || 'high',
+            cwe: 'CWE-798',
+            remediation: 'Rotate credential immediately and inject via environment secrets.',
             message: `Secret detected (${f.type || 'credential'}). Rotate immediately and move to secrets manager.`,
           });
         }
       }
     }
 
+    // 2. SQL-Alpha v2
     for (const f of files.filter((x) => x.toLowerCase().endsWith('.sql')).slice(0, 5)) {
       const aud = await dexCall('sqlalpha', 'audit', { sql: fs.readFileSync(f, 'utf8').slice(0, 16000) });
       if (aud.data?.safe_for_execution === false) {
@@ -226,7 +244,59 @@ async function main() {
             line: 1,
             ruleId: `DEXMOND_SQL_${String(sf.code || 'VIOLATION').toUpperCase()}`,
             severity: sf.severity || 'high',
+            cwe: 'CWE-89',
+            remediation: sf.remediation || 'Harden SQL statement and enable/force PostgreSQL RLS.',
             message: `${sf.message || sf.code} — ${sf.remediation || 'Harden SQL statement and enable/force RLS.'}`,
+          });
+        }
+      }
+    }
+
+    // 3. 17-CWE Static Code Security Review (ai.security_review, deterministic static mode)
+    if (ENABLE_CWE_REVIEW) {
+      const codeFiles = files.filter((x) => CODE_EXT.has(path.extname(x).toLowerCase())).slice(0, DEMO_MODE ? 3 : 10);
+      for (const f of codeFiles) {
+        const rev = await dexCall('ai', 'security_review', {
+          code: fs.readFileSync(f, 'utf8').slice(0, 3500),
+          language: path.extname(f).replace('.', ''),
+          deep_ai_analysis: false,
+        });
+        const list = rev.data?.findings || rev.data?.static_findings || [];
+        for (const cf of list) {
+          cweFindings++;
+          normalizedFindings.push({
+            engine: 'ai.security_review',
+            file: f,
+            line: Number(cf.line || 1),
+            ruleId: `DEXMOND_CWE_${String(cf.rule_id || cf.cwe || 'FINDING').replace(/[^A-Za-z0-9_-]/g, '_').toUpperCase()}`,
+            severity: cf.severity || 'high',
+            cwe: cf.cwe || null,
+            remediation: cf.remediation || cf.fix || 'Remediate CWE finding before merge.',
+            message: `${cf.cwe ? `[${cf.cwe}] ` : ''}${cf.title || cf.message || cf.rule_id}${cf.remediation ? ` — ${cf.remediation}` : ''}`,
+          });
+        }
+      }
+    }
+
+    // 4. Optional Sentinel 2.0 Firewall Policy Audit
+    if (ENABLE_FIREWALL_AUDIT) {
+      const jsonFiles = files.filter((x) => x.toLowerCase().endsWith('.json')).slice(0, 5);
+      for (const f of jsonFiles) {
+        let parsed = null;
+        try { parsed = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) { continue; }
+        if (!parsed || !Array.isArray(parsed.rules)) continue;
+        const compiled = await dexCall('sentinel', 'policy_compile', parsed);
+        for (const w of compiled.data?.warnings || []) {
+          firewallWarnings++;
+          normalizedFindings.push({
+            engine: 'sentinel.policy_compile',
+            file: f,
+            line: 1,
+            ruleId: 'DEXMOND_SENTINEL_EXPOSURE',
+            severity: 'high',
+            cwe: 'CWE-284',
+            remediation: 'Restrict source_cidr or enforce default_inbound: "deny".',
+            message: typeof w === 'string' ? w : (w.message || JSON.stringify(w)),
           });
         }
       }
@@ -246,10 +316,13 @@ async function main() {
 
   const summary = {
     ok: totalFindings === 0,
+    action_version: '1.1.0',
     files_scanned: files.length,
     total_findings: totalFindings,
     dlp_high_risk_items: dlpHighRiskItems,
     sql_audit_failures: sqlFailures,
+    cwe_findings: cweFindings,
+    firewall_warnings: firewallWarnings,
     sarif_file: SARIF_OUTPUT || null,
   };
   await upsertPrComment(summary, normalizedFindings);
