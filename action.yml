@@ -1,5 +1,5 @@
 name: 'Dexmond Security Gate'
-description: 'Zero-trust PR & CI security gate v1.1: 62-detector DLP secret scanner + 17-CWE static code review + SQL-Alpha RLS auditor + Sentinel firewall policy audit with SARIF 2.1.0 & PR annotations.'
+description: 'Zero-trust PR & CI security gate v1.2: 62-detector DLP secret scanner + 17-CWE static code review + SQL-Alpha RLS auditor + MCP tool-poisoning/annotation auditor + Sentinel firewall policy audit with SARIF 2.1.0 & PR annotations.'
 author: 'Dexmond Technologies Ltd'
 branding:
   icon: 'shield'
@@ -25,6 +25,10 @@ inputs:
     description: 'Run Sentinel 2.0 firewall policy audit (sentinel.policy_compile) on JSON policy files containing a rules[] array'
     required: false
     default: 'false'
+  enable_mcp_audit:
+    description: 'Run MCP 2025-06-18 tool-poisoning, credential-arg leak & annotation security audit (shield.mcp_audit) on JSON manifests containing tools[]'
+    required: false
+    default: 'true'
   fail_on_findings:
     description: 'Fail the workflow if secrets, CWE vulnerabilities, or critical SQL/firewall flaws are detected'
     required: false
@@ -59,6 +63,7 @@ runs:
         DEXMOND_SCAN_PATHS: ${{ inputs.scan_paths }}
         DEXMOND_ENABLE_CWE_REVIEW: ${{ inputs.enable_cwe_review }}
         DEXMOND_ENABLE_FIREWALL_AUDIT: ${{ inputs.enable_firewall_audit }}
+        DEXMOND_ENABLE_MCP_AUDIT: ${{ inputs.enable_mcp_audit }}
         DEXMOND_FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings }}
         DEXMOND_SARIF_OUTPUT: ${{ inputs.sarif_output }}
         DEXMOND_GITHUB_TOKEN: ${{ inputs.github_token }}

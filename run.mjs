@@ -19,6 +19,7 @@ const API_BASE = (process.env.DEXMOND_API_BASE || 'https://dexmond.com').replace
 const SCAN_PATHS = (process.env.DEXMOND_SCAN_PATHS || '.').split(',').map((s) => s.trim()).filter(Boolean);
 const ENABLE_CWE_REVIEW = (process.env.DEXMOND_ENABLE_CWE_REVIEW || 'true') !== 'false';
 const ENABLE_FIREWALL_AUDIT = (process.env.DEXMOND_ENABLE_FIREWALL_AUDIT || 'false') === 'true';
+const ENABLE_MCP_AUDIT = (process.env.DEXMOND_ENABLE_MCP_AUDIT || 'true') !== 'false';
 const FAIL_ON_FINDINGS = (process.env.DEXMOND_FAIL_ON_FINDINGS || 'true') !== 'false';
 const SARIF_OUTPUT = (process.env.DEXMOND_SARIF_OUTPUT || 'dexmond-gate.sarif').trim();
 const GITHUB_TOKEN = process.env.DEXMOND_GITHUB_TOKEN || '';
@@ -190,6 +191,7 @@ async function main() {
   let sqlFailures = 0;
   let cweFindings = 0;
   let firewallWarnings = 0;
+  let mcpFindings = 0;
 
   if (files.length > 0) {
     // 1. Shield DLP v2
@@ -301,6 +303,33 @@ async function main() {
         }
       }
     }
+
+    // 5. MCP 2025-06-18 Tool-Poisoning, Credential-Arg Leak & Annotation Audit (shield.mcp_audit)
+    if (ENABLE_MCP_AUDIT) {
+      const jsonFiles = files.filter((x) => x.toLowerCase().endsWith('.json')).slice(0, 10);
+      for (const f of jsonFiles) {
+        let parsed = null;
+        try { parsed = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) { continue; }
+        const toolsArr = Array.isArray(parsed?.tools)
+          ? parsed.tools
+          : (Array.isArray(parsed?.result?.tools) ? parsed.result.tools : null);
+        if (!toolsArr || toolsArr.length === 0 || typeof toolsArr[0]?.name !== 'string') continue;
+        const mcpRes = await dexCall('shield', 'mcp_audit', { tools: toolsArr });
+        for (const mf of mcpRes.data?.findings || []) {
+          mcpFindings++;
+          normalizedFindings.push({
+            engine: 'shield.mcp_audit',
+            file: f,
+            line: 1,
+            ruleId: mf.rule_id || 'MCP-AUDIT-FINDING',
+            severity: mf.severity || 'high',
+            cwe: mf.cwe || 'CWE-74',
+            remediation: mf.remediation || 'Harden MCP tool schema and add explicit MCP 2025-06-18 annotations.',
+            message: `[${mf.tool || 'mcp'}] ${mf.message || mf.rule_id}`,
+          });
+        }
+      }
+    }
   }
 
   for (const f of normalizedFindings) emitAnnotation(f);
@@ -316,13 +345,14 @@ async function main() {
 
   const summary = {
     ok: totalFindings === 0,
-    action_version: '1.1.0',
+    action_version: '1.2.0',
     files_scanned: files.length,
     total_findings: totalFindings,
     dlp_high_risk_items: dlpHighRiskItems,
     sql_audit_failures: sqlFailures,
     cwe_findings: cweFindings,
     firewall_warnings: firewallWarnings,
+    mcp_findings: mcpFindings,
     sarif_file: SARIF_OUTPUT || null,
   };
   await upsertPrComment(summary, normalizedFindings);
