@@ -1,10 +1,12 @@
 # Dexmond Security Gate (GitHub Action)
 
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-Dexmond%20Security%20Gate-blue.svg?logo=github)](https://github.com/marketplace/actions/dexmond-security-gate)
 [![CI](https://github.com/Dexmond-Technologies/dexmond-gate-action/actions/workflows/ci.yml/badge.svg)](https://github.com/Dexmond-Technologies/dexmond-gate-action/actions/workflows/ci.yml)
 [![npm @dexmond/sdk](https://img.shields.io/npm/v/@dexmond/sdk.svg)](https://www.npmjs.com/package/@dexmond/sdk)
+[![npm @dexmond/mcp-server](https://img.shields.io/npm/v/@dexmond/mcp-server.svg)](https://www.npmjs.com/package/@dexmond/mcp-server)
 [![PyPI dexmond-sdk](https://img.shields.io/pypi/v/dexmond-sdk.svg)](https://pypi.org/project/dexmond-sdk/)
 
-Zero-dependency GitHub Action that blocks leaked credentials, SQL injection sinks, `COPY ... PROGRAM` RCE, permissive `USING (true)` policies, and missing PostgreSQL/Supabase `ENABLE/FORCE ROW LEVEL SECURITY` directly in Pull Requests.
+Zero-dependency GitHub Action (**[live on GitHub Marketplace](https://github.com/marketplace/actions/dexmond-security-gate)**) that blocks leaked credentials (62 DLP detectors), 17-CWE static vulnerabilities, SQL injection sinks, `COPY ... PROGRAM` RCE, permissive `USING (true)` policies, missing PostgreSQL/Supabase `ENABLE/FORCE ROW LEVEL SECURITY`, and MCP `2025-06-18` tool-poisoning directly in Pull Requests.
 
 - **Inline PR Diff Annotations** (`::error` / `::warning`) on offending files
 - **SARIF 2.1.0 Output** for native **GitHub Security -> Code Scanning**
