@@ -1,5 +1,5 @@
 name: 'Dexmond Security Gate'
-description: 'Zero-trust PR & CI security gate v1.2: 62-detector DLP secret scanner + 17-CWE static code review + SQL-Alpha RLS auditor + MCP tool-poisoning/annotation auditor + Sentinel firewall policy audit with SARIF 2.1.0 & PR annotations.'
+description: 'Zero-trust CI security gate: 62-detector DLP secrets, 17-CWE review, Supabase RLS, MCP audit & SARIF 2.1.0.'
 author: 'Dexmond Technologies Ltd'
 branding:
   icon: 'shield'
