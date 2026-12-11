@@ -29,6 +29,14 @@ inputs:
     description: 'Run MCP 2025-06-18 tool-poisoning, credential-arg leak & annotation security audit (shield.mcp_audit) on JSON manifests containing tools[]'
     required: false
     default: 'true'
+  enable_rls_autofix:
+    description: 'Generate line-accurate Supabase/PostgreSQL RLS auto-fix SQL migration patches in PR comments, Job Summary, and SARIF'
+    required: false
+    default: 'true'
+  rls_patch_output:
+    description: 'Optional output path for consolidated auto-fix SQL migration patch (written only when RLS issues are detected)'
+    required: false
+    default: 'dexmond-rls-autofix.sql'
   fail_on_findings:
     description: 'Fail the workflow if secrets, CWE vulnerabilities, or critical SQL/firewall flaws are detected'
     required: false
@@ -52,6 +60,9 @@ outputs:
   sarif_file:
     description: 'Path to generated SARIF 2.1.0 file'
     value: ${{ steps.gate.outputs.sarif_file }}
+  rls_patch_file:
+    description: 'Path to generated consolidated Supabase/PostgreSQL RLS auto-fix SQL patch (empty when clean)'
+    value: ${{ steps.gate.outputs.rls_patch_file }}
 runs:
   using: 'composite'
   steps:
@@ -64,6 +75,8 @@ runs:
         DEXMOND_ENABLE_CWE_REVIEW: ${{ inputs.enable_cwe_review }}
         DEXMOND_ENABLE_FIREWALL_AUDIT: ${{ inputs.enable_firewall_audit }}
         DEXMOND_ENABLE_MCP_AUDIT: ${{ inputs.enable_mcp_audit }}
+        DEXMOND_ENABLE_RLS_AUTOFIX: ${{ inputs.enable_rls_autofix }}
+        DEXMOND_RLS_PATCH_OUTPUT: ${{ inputs.rls_patch_output }}
         DEXMOND_FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings }}
         DEXMOND_SARIF_OUTPUT: ${{ inputs.sarif_output }}
         DEXMOND_GITHUB_TOKEN: ${{ inputs.github_token }}

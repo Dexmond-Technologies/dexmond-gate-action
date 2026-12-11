@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 /**
- * Dexmond Security Gate GitHub Action Runner v1.1.0 (Zero Runtime Dependencies)
- * - Scans source/config/SQL/policy files using:
+ * Dexmond Security Gate GitHub Action Runner v1.3.0 (Zero Runtime Dependencies)
+ * - Scans source/config/SQL/policy/MCP files using:
  *     1. Dexmond Shield DLP v2 (62 secret/PII detectors)
- *     2. Agent SQL-Alpha v2 (SQLi + PostgreSQL/Supabase RLS)
+ *     2. Agent SQL-Alpha v2 + Deterministic RLSGuard Auto-Fix Patch Engine (Supabase/PostgreSQL RLS)
  *     3. Zero-Trust 17-CWE Code Security Review (ai.security_review static mode)
  *     4. Optional Sentinel 2.0 Firewall Policy Audit (sentinel.policy_compile)
+ *     5. MCP 2025-06-18 Tool-Poisoning & Annotation Auditor (shield.mcp_audit)
  * - Emits native GitHub Actions inline diff annotations (::error / ::warning) with line numbers
- * - Writes SARIF 2.1.0 for GitHub Security -> Code Scanning
- * - Optionally upserts a clean PR summary comment when github_token is passed
+ * - Writes SARIF 2.1.0 for GitHub Security -> Code Scanning (with SQL remediation markdown)
+ * - Upserts PR summary comment with copy-pasteable RLS Auto-Fix SQL patches & writes GITHUB_STEP_SUMMARY
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { analyzeSqlRlsAutofix, buildRlsPatchMarkdown, buildConsolidatedSqlPatch } from './rls_autofix.mjs';
 
 const API_KEY = process.env.DEXMOND_API_KEY || '';
 const API_BASE = (process.env.DEXMOND_API_BASE || 'https://dexmond.com').replace(/\/+$/, '');
@@ -20,8 +22,10 @@ const SCAN_PATHS = (process.env.DEXMOND_SCAN_PATHS || '.').split(',').map((s) =>
 const ENABLE_CWE_REVIEW = (process.env.DEXMOND_ENABLE_CWE_REVIEW || 'true') !== 'false';
 const ENABLE_FIREWALL_AUDIT = (process.env.DEXMOND_ENABLE_FIREWALL_AUDIT || 'false') === 'true';
 const ENABLE_MCP_AUDIT = (process.env.DEXMOND_ENABLE_MCP_AUDIT || 'true') !== 'false';
+const ENABLE_RLS_AUTOFIX = (process.env.DEXMOND_ENABLE_RLS_AUTOFIX || 'true') !== 'false';
 const FAIL_ON_FINDINGS = (process.env.DEXMOND_FAIL_ON_FINDINGS || 'true') !== 'false';
 const SARIF_OUTPUT = (process.env.DEXMOND_SARIF_OUTPUT || 'dexmond-gate.sarif').trim();
+const RLS_PATCH_OUTPUT = (process.env.DEXMOND_RLS_PATCH_OUTPUT || 'dexmond-rls-autofix.sql').trim();
 const GITHUB_TOKEN = process.env.DEXMOND_GITHUB_TOKEN || '';
 const DEMO_MODE = (process.env.DEXMOND_DEMO_MODE || 'false') === 'true';
 
@@ -94,11 +98,17 @@ function buildSarif(findings) {
     if (!rulesMap.has(f.ruleId)) {
       const tags = ['security', 'dexmond', f.engine];
       if (f.cwe) tags.push(`external/cwe/${String(f.cwe).toLowerCase()}`);
+      const helpObj = f.remediation
+        ? {
+            text: f.remediation,
+            ...(f.sqlFix ? { markdown: `${f.remediation}\n\n\`\`\`sql\n${f.sqlFix}\n\`\`\`` } : {}),
+          }
+        : undefined;
       rulesMap.set(f.ruleId, {
         id: f.ruleId,
         name: f.ruleId,
         shortDescription: { text: f.cwe ? `${f.ruleId} (${f.cwe})` : f.ruleId },
-        help: f.remediation ? { text: f.remediation } : undefined,
+        help: helpObj,
         defaultConfiguration: { level: f.severity === 'critical' || f.severity === 'high' ? 'error' : 'warning' },
         properties: { tags },
       });
@@ -125,7 +135,7 @@ function buildSarif(findings) {
         tool: {
           driver: {
             name: 'Dexmond Security Gate',
-            version: '1.1.0',
+            version: '1.3.0',
             informationUri: 'https://dexmond.com/integrations.html',
             rules: Array.from(rulesMap.values()),
           },
@@ -136,7 +146,32 @@ function buildSarif(findings) {
   };
 }
 
-async function upsertPrComment(summary, findings) {
+function buildReportMarkdown(summary, findings, rlsPatches) {
+  const rows = findings.slice(0, 25).map((f) => `| \`${f.severity.toUpperCase()}\` | \`${f.file}:${f.line || 1}\` | \`${f.ruleId}\` | ${String(f.message).replace(/\|/g, '\\|')} |`).join('\n');
+  const patchSection = buildRlsPatchMarkdown(rlsPatches);
+  return [
+    '<!-- dexmond-gate-report -->',
+    `### ${summary.total_findings === 0 ? '✅ Dexmond Security Gate v1.3: PASS' : `🚨 Dexmond Security Gate v1.3: ${summary.total_findings} Finding(s)`}`,
+    `Scanned **${summary.files_scanned}** file(s) using Shield DLP v2 + SQL-Alpha/RLSGuard${ENABLE_CWE_REVIEW ? ' + 17-CWE Code Review' : ''}${ENABLE_MCP_AUDIT ? ' + MCP Audit' : ''}${ENABLE_FIREWALL_AUDIT ? ' + Sentinel Firewall Audit' : ''} (\`${DEMO_MODE ? 'demo_mode' : 'live_api'}\`).`,
+    '',
+    findings.length > 0
+      ? `| Severity | Location | Rule | Details |\n|---|---|---|---|\n${rows}`
+      : 'No leaked secrets, CWE code vulnerabilities, SQL injection sinks, or missing PostgreSQL/Supabase RLS policies detected.',
+    ...(patchSection ? ['', patchSection] : []),
+    '',
+    '<sub>Powered by [Dexmond Technologies](https://dexmond.com/integrations.html) · [Marketplace Action](https://github.com/marketplace/actions/dexmond-security-gate)</sub>',
+  ].join('\n');
+}
+
+async function upsertPrComment(summary, findings, rlsPatches) {
+  const body = buildReportMarkdown(summary, findings, rlsPatches);
+
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    try {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${body}\n`);
+    } catch (_) {}
+  }
+
   if (!GITHUB_TOKEN || !process.env.GITHUB_REPOSITORY || !process.env.GITHUB_EVENT_PATH) return;
   let event = {};
   try { event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')); } catch (_) { return; }
@@ -144,25 +179,12 @@ async function upsertPrComment(summary, findings) {
   if (!prNumber) return;
 
   const marker = '<!-- dexmond-gate-report -->';
-  const rows = findings.slice(0, 25).map((f) => `| \`${f.severity.toUpperCase()}\` | \`${f.file}:${f.line || 1}\` | \`${f.ruleId}\` | ${String(f.message).replace(/\|/g, '\\|')} |`).join('\n');
-  const body = [
-    marker,
-    `### ${summary.total_findings === 0 ? '✅ Dexmond Security Gate v1.1: PASS' : `🚨 Dexmond Security Gate v1.1: ${summary.total_findings} Finding(s)`}`,
-    `Scanned **${summary.files_scanned}** file(s) using Shield DLP v2 + SQL-Alpha v2${ENABLE_CWE_REVIEW ? ' + 17-CWE Code Review' : ''}${ENABLE_FIREWALL_AUDIT ? ' + Sentinel Firewall Audit' : ''} (\`${DEMO_MODE ? 'demo_mode' : 'live_api'}\`).`,
-    '',
-    findings.length > 0
-      ? `| Severity | Location | Rule | Details |\n|---|---|---|---|\n${rows}`
-      : 'No leaked secrets, CWE code vulnerabilities, SQL injection sinks, or missing PostgreSQL RLS policies detected.',
-    '',
-    '<sub>Powered by [Dexmond Technologies](https://dexmond.com/integrations.html) · [Marketplace Action](https://github.com/Dexmond-Technologies/dexmond-gate-action)</sub>',
-  ].join('\n');
-
   const base = `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/issues/${prNumber}/comments`;
   const headers = {
     Authorization: `Bearer ${GITHUB_TOKEN}`,
     Accept: 'application/vnd.github+json',
     'Content-Type': 'application/json',
-    'User-Agent': 'dexmond-gate-action/1.1',
+    'User-Agent': 'dexmond-gate-action/1.3',
   };
   try {
     const listRes = await fetch(`${base}?per_page=50`, { headers });
@@ -187,6 +209,7 @@ async function main() {
   for (const p of SCAN_PATHS) collectFiles(p, files);
 
   const normalizedFindings = [];
+  const rlsPatches = [];
   let dlpHighRiskItems = 0;
   let sqlFailures = 0;
   let cweFindings = 0;
@@ -234,17 +257,32 @@ async function main() {
       }
     }
 
-    // 2. SQL-Alpha v2
-    for (const f of files.filter((x) => x.toLowerCase().endsWith('.sql')).slice(0, 5)) {
-      const aud = await dexCall('sqlalpha', 'audit', { sql: fs.readFileSync(f, 'utf8').slice(0, 16000) });
+    // 2. SQL-Alpha v2 + Deterministic Supabase/PostgreSQL RLS Auto-Fix Patch Engine
+    const sqlFiles = files.filter((x) => x.toLowerCase().endsWith('.sql')).slice(0, 15);
+    for (const f of sqlFiles) {
+      const sqlContent = fs.readFileSync(f, 'utf8').slice(0, 16000);
+      let fileHasRlsAutofix = false;
+      if (ENABLE_RLS_AUTOFIX) {
+        const localRls = analyzeSqlRlsAutofix(sqlContent, f);
+        if (localRls.findings.length > 0) {
+          fileHasRlsAutofix = true;
+          sqlFailures++;
+          normalizedFindings.push(...localRls.findings);
+          rlsPatches.push(...localRls.patches);
+        }
+      }
+      const aud = await dexCall('sqlalpha', 'audit', { sql: sqlContent });
       if (aud.data?.safe_for_execution === false) {
-        sqlFailures++;
+        if (!fileHasRlsAutofix) sqlFailures++;
         for (const sf of aud.data?.findings || []) {
+          const codeUpper = String(sf.code || 'VIOLATION').toUpperCase();
+          // Skip duplicate generic RLS warnings if deterministic line-level RLSGuard patch already emitted
+          if (fileHasRlsAutofix && /RLS|ROW_LEVEL_SECURITY|PERMISSIVE|COPY_PROGRAM/.test(codeUpper)) continue;
           normalizedFindings.push({
             engine: 'sqlalpha.audit',
             file: f,
             line: 1,
-            ruleId: `DEXMOND_SQL_${String(sf.code || 'VIOLATION').toUpperCase()}`,
+            ruleId: `DEXMOND_SQL_${codeUpper}`,
             severity: sf.severity || 'high',
             cwe: 'CWE-89',
             remediation: sf.remediation || 'Harden SQL statement and enable/force PostgreSQL RLS.',
@@ -338,24 +376,35 @@ async function main() {
     fs.writeFileSync(SARIF_OUTPUT, JSON.stringify(buildSarif(normalizedFindings), null, 2));
   }
 
+  let wroteRlsPatchFile = '';
+  if (RLS_PATCH_OUTPUT && rlsPatches.length > 0) {
+    fs.writeFileSync(RLS_PATCH_OUTPUT, buildConsolidatedSqlPatch(rlsPatches));
+    wroteRlsPatchFile = RLS_PATCH_OUTPUT;
+  }
+
   const totalFindings = normalizedFindings.length;
   if (process.env.GITHUB_OUTPUT) {
-    fs.appendFileSync(process.env.GITHUB_OUTPUT, `total_findings=${totalFindings}\nsarif_file=${SARIF_OUTPUT}\n`);
+    fs.appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `total_findings=${totalFindings}\nsarif_file=${SARIF_OUTPUT}\nrls_patch_file=${wroteRlsPatchFile}\n`
+    );
   }
 
   const summary = {
     ok: totalFindings === 0,
-    action_version: '1.2.0',
+    action_version: '1.3.0',
     files_scanned: files.length,
     total_findings: totalFindings,
     dlp_high_risk_items: dlpHighRiskItems,
     sql_audit_failures: sqlFailures,
+    rls_autofix_patches: rlsPatches.length,
     cwe_findings: cweFindings,
     firewall_warnings: firewallWarnings,
     mcp_findings: mcpFindings,
     sarif_file: SARIF_OUTPUT || null,
+    rls_patch_file: wroteRlsPatchFile || null,
   };
-  await upsertPrComment(summary, normalizedFindings);
+  await upsertPrComment(summary, normalizedFindings, rlsPatches);
   console.log(JSON.stringify(summary, null, 2));
 
   if (FAIL_ON_FINDINGS && totalFindings > 0) {
