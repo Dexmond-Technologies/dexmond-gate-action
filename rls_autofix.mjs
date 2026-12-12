@@ -5,59 +5,69 @@
  * locked search_path, and COPY ... PROGRAM RCE sinks, emitting exact copy-paste SQL fixes.
  */
 
+const TEMP_PREFIX_RE = /\b(?:TEMP|TEMPORARY)\s+$/i;
+const PERMISSIVE_USING_RE = /\bUSING\s*\(\s*true\s*\)/i;
+const PERMISSIVE_CHECK_RE = /\bWITH\s+CHECK\s*\(\s*true\s*\)/i;
+const ANON_OR_PUBLIC_RE = /\b(?:anon|public)\b/i;
+const SECURITY_DEFINER_RE = /\bSECURITY\s+DEFINER\b/i;
+const SET_SEARCH_PATH_RE = /\bSET\s+search_path\b/i;
+const COPY_WORD_RE = /\bCOPY\b/i;
+const ALTER_RLS_RE = /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([a-zA-Z0-9_."]+)\s+(ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b/gi;
+const CREATE_TABLE_RE = /\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."]+)\s*\(/gi;
+const POLICY_HEADER_RE = /\bCREATE\s+POLICY\s+(?:"([^"]+)"|([a-zA-Z0-9_]+))\s+ON\s+([a-zA-Z0-9_."]+)/gi;
+const GRANT_HEADER_RE = /\bGRANT\s+ALL(?:\s+PRIVILEGES)?\s+ON\s+(?:TABLE\s+)?([a-zA-Z0-9_."]+)\s+TO\b/gi;
+const FN_HEADER_RE = /\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-zA-Z0-9_."]+)\s*\(/gi;
+const DOLLAR_TAG_RE = /\$[a-zA-Z0-9_]*\$/g;
+const COPY_PROG_RE = /\b(?:FROM|TO)\s+PROGRAM\b/gi;
+
+const SQL_TOKEN_OR_COMMENT_RE = /'[^']*(?:'|$)|"[^"]*(?:"|$)|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g;
+
 function stripSqlCommentsPreserveLines(sql) {
-  let out = '';
-  let i = 0;
-  let inSingle = false;
-  let inDouble = false;
-  while (i < sql.length) {
-    const ch = sql[i];
-    const next = sql[i + 1];
-    if (!inSingle && !inDouble && ch === '-' && next === '-') {
-      while (i < sql.length && sql[i] !== '\n') {
-        out += ' ';
-        i++;
-      }
-      continue;
-    }
-    if (!inSingle && !inDouble && ch === '/' && next === '*') {
-      out += '  ';
-      i += 2;
-      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) {
-        out += sql[i] === '\n' ? '\n' : ' ';
-        i++;
-      }
-      if (i < sql.length) {
-        out += '  ';
-        i += 2;
-      }
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-    } else if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
+  if (sql.indexOf('--') === -1 && sql.indexOf('/*') === -1) return sql;
+  return sql.replace(SQL_TOKEN_OR_COMMENT_RE, (m) => {
+    const c0 = m.charCodeAt(0);
+    if (c0 === 45) return ' '.repeat(m.length); // -- line comment
+    if (c0 === 47) return m.indexOf('\n') === -1 ? ' '.repeat(m.length) : m.replace(/[^\n]/g, ' '); // /* block comment */
+    return m; // quoted string or identifier
+  });
 }
 
-function lineNumberAt(text, index) {
-  let line = 1;
-  for (let i = 0; i < index && i < text.length; i++) {
-    if (text[i] === '\n') line++;
+function buildLineIndex(text) {
+  const newlines = [];
+  let pos = text.indexOf('\n');
+  while (pos !== -1) {
+    newlines.push(pos);
+    pos = text.indexOf('\n', pos + 1);
   }
-  return line;
+  return newlines;
+}
+
+function lineNumberAt(newlines, index) {
+  let lo = 0;
+  let hi = newlines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (newlines[mid] < index) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo + 1;
 }
 
 function normalizeTableRef(raw) {
-  const cleaned = String(raw || '').trim().replace(/"/g, '');
-  if (!cleaned) return '';
-  const parts = cleaned.split('.').map((p) => p.trim()).filter(Boolean);
-  if (parts.length === 1) return `public.${parts[0].toLowerCase()}`;
-  return `${parts[0].toLowerCase()}.${parts[1].toLowerCase()}`;
+  if (!raw) return '';
+  let s = String(raw);
+  if (s.indexOf('"') !== -1) s = s.replace(/"/g, '');
+  s = s.trim().toLowerCase();
+  if (!s) return '';
+  const dot = s.indexOf('.');
+  if (dot === -1) return `public.${s}`;
+  const schema = s.slice(0, dot).trim();
+  const rest = s.slice(dot + 1).trim();
+  if (!schema) return rest ? `public.${rest}` : '';
+  if (!rest) return `public.${schema}`;
+  const dot2 = rest.indexOf('.');
+  const table = dot2 === -1 ? rest : rest.slice(0, dot2).trim();
+  return table ? `${schema}.${table}` : `public.${schema}`;
 }
 
 function shortTableName(qualified) {
@@ -72,34 +82,39 @@ function shortTableName(qualified) {
 export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
   const text = String(sql || '');
   const clean = stripSqlCommentsPreserveLines(text);
+  let newlines = null;
+  const getLine = (idx) => {
+    if (newlines === null) newlines = buildLineIndex(clean);
+    return lineNumberAt(newlines, idx);
+  };
   const findings = [];
   const patches = [];
 
-  // 1. Collect all tables with ENABLE / FORCE ROW LEVEL SECURITY
+  // 1. Collect all tables with ENABLE / FORCE ROW LEVEL SECURITY (single pass)
   const enabledTables = new Set();
   const forcedTables = new Set();
 
-  const enableRe = /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([a-zA-Z0-9_."]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY\b/gi;
-  for (const m of clean.matchAll(enableRe)) {
-    enabledTables.add(normalizeTableRef(m[1]));
-  }
-  const forceRe = /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([a-zA-Z0-9_."]+)\s+FORCE\s+ROW\s+LEVEL\s+SECURITY\b/gi;
-  for (const m of clean.matchAll(forceRe)) {
-    forcedTables.add(normalizeTableRef(m[1]));
+  ALTER_RLS_RE.lastIndex = 0;
+  let am;
+  while ((am = ALTER_RLS_RE.exec(clean)) !== null) {
+    const tbl = normalizeTableRef(am[1]);
+    if (am[2].charCodeAt(0) === 69 || am[2].charCodeAt(0) === 101) enabledTables.add(tbl);
+    else forcedTables.add(tbl);
   }
 
   // 2. Inspect CREATE TABLE statements (ignore TEMP/TEMPORARY tables)
-  const createTableRe = /\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."]+)\s*\(/gi;
+  CREATE_TABLE_RE.lastIndex = 0;
   const seenTables = new Set();
-  for (const m of clean.matchAll(createTableRe)) {
-    const prefix = clean.slice(Math.max(0, m.index - 20), m.index);
-    if (/\b(?:TEMP|TEMPORARY)\s+$/i.test(prefix)) continue;
+  let cm;
+  while ((cm = CREATE_TABLE_RE.exec(clean)) !== null) {
+    const prefix = clean.slice(Math.max(0, cm.index - 20), cm.index);
+    if (TEMP_PREFIX_RE.test(prefix)) continue;
 
-    const tbl = normalizeTableRef(m[1]);
+    const tbl = normalizeTableRef(cm[1]);
     if (!tbl || seenTables.has(tbl)) continue;
     seenTables.add(tbl);
 
-    const line = lineNumberAt(clean, m.index);
+    const line = getLine(cm.index);
     const shortName = shortTableName(tbl);
 
     if (!enabledTables.has(tbl)) {
@@ -144,17 +159,23 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
     }
   }
 
-  // 3. Detect overly permissive CREATE POLICY ... USING (true) / WITH CHECK (true)
-  const policyRe = /\bCREATE\s+POLICY\s+(?:"([^"]+)"|([a-zA-Z0-9_]+))\s+ON\s+([a-zA-Z0-9_."]+)([\s\S]*?);/gi;
-  for (const m of clean.matchAll(policyRe)) {
-    const policyName = (m[1] || m[2] || 'policy').trim();
-    const tbl = normalizeTableRef(m[3]);
-    const clause = m[4] || '';
-    const hasPermissiveUsing = /\bUSING\s*\(\s*true\s*\)/i.test(clause);
-    const hasPermissiveCheck = /\bWITH\s+CHECK\s*\(\s*true\s*\)/i.test(clause);
+  // 3. Detect overly permissive CREATE POLICY ... USING (true) / WITH CHECK (true) (linear scan, ReDoS-safe)
+  POLICY_HEADER_RE.lastIndex = 0;
+  let pm;
+  while ((pm = POLICY_HEADER_RE.exec(clean)) !== null) {
+    const headerEnd = pm.index + pm[0].length;
+    const semiIdx = clean.indexOf(';', headerEnd);
+    if (semiIdx === -1) break;
+    POLICY_HEADER_RE.lastIndex = semiIdx + 1;
+
+    const policyName = (pm[1] || pm[2] || 'policy').trim();
+    const tbl = normalizeTableRef(pm[3]);
+    const clause = clean.slice(headerEnd, semiIdx);
+    const hasPermissiveUsing = PERMISSIVE_USING_RE.test(clause);
+    const hasPermissiveCheck = PERMISSIVE_CHECK_RE.test(clause);
     if (!hasPermissiveUsing && !hasPermissiveCheck) continue;
 
-    const line = lineNumberAt(clean, m.index);
+    const line = getLine(pm.index);
     const sqlFix = [
       `DROP POLICY IF EXISTS "${policyName}" ON ${tbl};`,
       `CREATE POLICY "${policyName}"`,
@@ -179,14 +200,20 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
     patches.push({ file: filePath, line, ruleId: 'DEXMOND_RLS_PERMISSIVE_TRUE', title: `Tighten permissive policy "${policyName}" on ${tbl}`, sql: sqlFix });
   }
 
-  // 4. Detect GRANT ALL ... TO anon / PUBLIC
-  const grantRe = /\bGRANT\s+ALL(?:\s+PRIVILEGES)?\s+ON\s+(?:TABLE\s+)?([a-zA-Z0-9_."]+)\s+TO\s+([^;]+);/gi;
-  for (const m of clean.matchAll(grantRe)) {
-    const tbl = normalizeTableRef(m[1]);
-    const grantees = m[2] || '';
-    if (!/\b(?:anon|public)\b/i.test(grantees)) continue;
+  // 4. Detect GRANT ALL ... TO anon / PUBLIC (linear scan, ReDoS-safe)
+  GRANT_HEADER_RE.lastIndex = 0;
+  let gm;
+  while ((gm = GRANT_HEADER_RE.exec(clean)) !== null) {
+    const headerEnd = gm.index + gm[0].length;
+    const semiIdx = clean.indexOf(';', headerEnd);
+    if (semiIdx === -1) break;
+    GRANT_HEADER_RE.lastIndex = semiIdx + 1;
 
-    const line = lineNumberAt(clean, m.index);
+    const tbl = normalizeTableRef(gm[1]);
+    const grantees = clean.slice(headerEnd, semiIdx);
+    if (!ANON_OR_PUBLIC_RE.test(grantees)) continue;
+
+    const line = getLine(gm.index);
     const sqlFix = `REVOKE ALL ON TABLE ${tbl} FROM anon, PUBLIC;`;
     findings.push({
       engine: 'rlsguard.autofix',
@@ -202,14 +229,26 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
     patches.push({ file: filePath, line, ruleId: 'DEXMOND_RLS_ANON_GRANT', title: `Revoke anon/PUBLIC grants on ${tbl}`, sql: sqlFix });
   }
 
-  // 5. Detect SECURITY DEFINER functions missing SET search_path
-  const secDefRe = /\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-zA-Z0-9_."]+\s*\([^)]*\))([\s\S]*?)\bSECURITY\s+DEFINER\b([\s\S]*?)(?:\$\$|\$body\$|\$[a-zA-Z0-9_]*\$)/gi;
-  for (const m of clean.matchAll(secDefRe)) {
-    const fnSig = m[1].replace(/\s+/g, ' ').trim();
-    const headerSegment = `${m[2] || ''} ${m[3] || ''}`;
-    if (/\bSET\s+search_path\b/i.test(headerSegment)) continue;
+  // 5. Detect SECURITY DEFINER functions missing SET search_path (linear scan, ReDoS-safe)
+  FN_HEADER_RE.lastIndex = 0;
+  let fm;
+  while ((fm = FN_HEADER_RE.exec(clean)) !== null) {
+    const openParenIdx = fm.index + fm[0].length - 1;
+    const closeParenIdx = clean.indexOf(')', openParenIdx + 1);
+    if (closeParenIdx === -1) break;
 
-    const line = lineNumberAt(clean, m.index);
+    DOLLAR_TAG_RE.lastIndex = closeParenIdx + 1;
+    const dollarMatch = DOLLAR_TAG_RE.exec(clean);
+    if (!dollarMatch) break;
+
+    const headerSegment = clean.slice(closeParenIdx + 1, dollarMatch.index);
+    FN_HEADER_RE.lastIndex = dollarMatch.index + dollarMatch[0].length;
+
+    if (!SECURITY_DEFINER_RE.test(headerSegment)) continue;
+    if (SET_SEARCH_PATH_RE.test(headerSegment)) continue;
+
+    const fnSig = `${fm[1]}${clean.slice(openParenIdx, closeParenIdx + 1)}`.replace(/\s+/g, ' ').trim();
+    const line = getLine(fm.index);
     const sqlFix = `ALTER FUNCTION ${fnSig} SET search_path = '';`;
     findings.push({
       engine: 'rlsguard.autofix',
@@ -225,10 +264,15 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
     patches.push({ file: filePath, line, ruleId: 'DEXMOND_SQL_SECURITY_DEFINER_SEARCH_PATH', title: `Pin search_path on ${fnSig}`, sql: sqlFix });
   }
 
-  // 6. Detect COPY ... FROM/TO PROGRAM RCE sink
-  const copyProgRe = /\bCOPY\b[\s\S]{0,160}\b(?:FROM|TO)\s+PROGRAM\b/gi;
-  for (const m of clean.matchAll(copyProgRe)) {
-    const line = lineNumberAt(clean, m.index);
+  // 6. Detect COPY ... FROM/TO PROGRAM RCE sink (anchor on FROM/TO PROGRAM for zero backtracking)
+  COPY_PROG_RE.lastIndex = 0;
+  let cpm;
+  while ((cpm = COPY_PROG_RE.exec(clean)) !== null) {
+    const winStart = Math.max(0, cpm.index - 160);
+    const before = clean.slice(winStart, cpm.index);
+    const copyMatch = COPY_WORD_RE.exec(before);
+    if (!copyMatch) continue;
+    const line = getLine(winStart + copyMatch.index);
     const sqlFix = '-- Remove COPY ... PROGRAM immediately (arbitrary OS command execution on database host).';
     findings.push({
       engine: 'rlsguard.autofix',
