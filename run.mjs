@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Dexmond Security Gate GitHub Action Runner v1.3.0 (Zero Runtime Dependencies)
+ * Dexmond Security Gate GitHub Action Runner v1.3.1 (Zero Runtime Dependencies)
  * - Scans source/config/SQL/policy/MCP files using:
  *     1. Dexmond Shield DLP v2 (62 secret/PII detectors)
  *     2. Agent SQL-Alpha v2 + Deterministic RLSGuard Auto-Fix Patch Engine (Supabase/PostgreSQL RLS)
@@ -135,7 +135,7 @@ function buildSarif(findings) {
         tool: {
           driver: {
             name: 'Dexmond Security Gate',
-            version: '1.3.0',
+            version: '1.3.1',
             informationUri: 'https://dexmond.com/integrations.html',
             rules: Array.from(rulesMap.values()),
           },
@@ -392,7 +392,7 @@ async function main() {
 
   const summary = {
     ok: totalFindings === 0,
-    action_version: '1.3.0',
+    action_version: '1.3.1',
     files_scanned: files.length,
     total_findings: totalFindings,
     dlp_high_risk_items: dlpHighRiskItems,

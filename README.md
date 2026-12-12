@@ -6,9 +6,9 @@
 [![npm @dexmond/mcp-server](https://img.shields.io/npm/v/@dexmond/mcp-server.svg)](https://www.npmjs.com/package/@dexmond/mcp-server)
 [![PyPI dexmond-sdk](https://img.shields.io/pypi/v/dexmond-sdk.svg)](https://pypi.org/project/dexmond-sdk/)
 
-Zero-dependency GitHub Action (**[live on GitHub Marketplace](https://github.com/marketplace/actions/dexmond-security-gate)**) that blocks leaked credentials (62 DLP detectors), 17-CWE static vulnerabilities, SQL injection sinks, `COPY ... PROGRAM` RCE, permissive `USING (true)` policies, missing PostgreSQL/Supabase `ENABLE/FORCE ROW LEVEL SECURITY`, and MCP `2025-06-18` tool-poisoning directly in Pull Requests — now with **deterministic Supabase/PostgreSQL RLS Auto-Fix SQL patches (`v1.3.0`)**.
+Zero-dependency GitHub Action (**[live on GitHub Marketplace](https://github.com/marketplace/actions/dexmond-security-gate)**) that blocks leaked credentials (62 DLP detectors), 17-CWE static vulnerabilities, SQL injection sinks, `COPY ... PROGRAM` RCE, permissive `USING (true)` policies, missing PostgreSQL/Supabase `ENABLE/FORCE ROW LEVEL SECURITY`, and MCP `2025-06-18` tool-poisoning directly in Pull Requests — now with **O(N) ReDoS-free deterministic Supabase/PostgreSQL RLS Auto-Fix SQL patches (`v1.3.1`)**.
 
-- **Supabase/PostgreSQL RLS Auto-Fix PR Patches (`v1.3.0`)** — catches 6 critical RLS/SQL flaws with exact line numbers and emits copy-pasteable hardening SQL in PR comments, `GITHUB_STEP_SUMMARY`, SARIF `help.markdown`, and a consolidated `dexmond-rls-autofix.sql` artifact (`outputs.rls_patch_file`)
+- **Supabase/PostgreSQL RLS Auto-Fix PR Patches (`v1.3.1`)** — catches 6 critical RLS/SQL flaws with exact line numbers using an O(N) ReDoS-hardened scanner (2,200-input fuzz suite verified) and emits copy-pasteable hardening SQL in PR comments, `GITHUB_STEP_SUMMARY`, SARIF `help.markdown`, and a consolidated `dexmond-rls-autofix.sql` artifact (`outputs.rls_patch_file`)
 - **Inline PR Diff Annotations** (`::error` / `::warning`) on offending files
 - **SARIF 2.1.0 Output** for native **GitHub Security -> Code Scanning**
 - **Automatic PR Summary Comment** (single upserted comment when `github_token` is provided)
@@ -51,7 +51,7 @@ jobs:
 
 Get a free API key with **€5.00 Welcome Credits (5,000 credits)** at [dexmond.com/register.php](https://dexmond.com/register.php).
 
-## Deterministic Supabase / PostgreSQL RLS Auto-Fix Rules (`v1.3.0`)
+## Deterministic Supabase / PostgreSQL RLS Auto-Fix Rules (`v1.3.1`)
 
 | Rule ID | Severity | What It Catches | Auto-Fix Generated |
 |---|---|---|---|
