@@ -1,6 +1,7 @@
 # Dexmond Security Gate (GitHub Action)
 
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-Dexmond%20Security%20Gate-blue.svg?logo=github)](https://github.com/marketplace/actions/dexmond-security-gate)
+[![Dexmond MCP Security: Grade A (100/100)](https://api.dexmond.com/v1/mcp/badge.svg?token=eyJ2IjoxLCJzIjoiZGV4bW9uZC11bmlmaWVkLW1jcCIsInZlciI6IjEuNC4wLWNvbW1lcmNpYWwiLCJnIjoiQSIsInNjIjoxMDAsInRjIjoyNSwiZmMiOjAsInZkIjoicGFzcyIsImgiOiIzYzZhOGJlODRjMTNmYTAxIiwiaWF0IjoxNzk3MTI4MTkyfQ.PyC2RRfavpXFVyMwhfmtwDVY3xx9jPRSsS0kf1C3hBI)](https://dexmond.com/rlsguard.html)
 [![CI](https://github.com/Dexmond-Technologies/dexmond-gate-action/actions/workflows/ci.yml/badge.svg)](https://github.com/Dexmond-Technologies/dexmond-gate-action/actions/workflows/ci.yml)
 [![npm @dexmond/sdk](https://img.shields.io/npm/v/@dexmond/sdk.svg)](https://www.npmjs.com/package/@dexmond/sdk)
 [![npm @dexmond/mcp-server](https://img.shields.io/npm/v/@dexmond/mcp-server.svg)](https://www.npmjs.com/package/@dexmond/mcp-server)
