@@ -37,16 +37,16 @@ jobs:
 
       - name: Create sample unsafe SQL fixture
         run: |
-          mkdir -p /tmp/gate-fixture
-          printf "CREATE TABLE public.items (id uuid);\nDELETE FROM public.items;\n" > /tmp/gate-fixture/unsafe.sql
+          mkdir -p .gate-fixture
+          printf "CREATE TABLE public.items (id uuid);\nDELETE FROM public.items;\n" > .gate-fixture/unsafe.sql
 
       - name: Run Dexmond Security Gate (demo_mode preview)
         id: gate
         uses: ./
         with:
           demo_mode: "true"
-          scan_paths: "/tmp/gate-fixture/unsafe.sql"
-          sarif_output: "/tmp/gate-fixture/out.sarif"
+          scan_paths: ".gate-fixture/unsafe.sql"
+          sarif_output: ".gate-fixture/out.sarif"
           fail_on_findings: "false"
 
       - name: Validate findings & SARIF 2.1.0 output
@@ -54,7 +54,7 @@ jobs:
           node -e '
             const fs = require("fs");
             const assert = require("assert");
-            const s = JSON.parse(fs.readFileSync("/tmp/gate-fixture/out.sarif", "utf8"));
+            const s = JSON.parse(fs.readFileSync(".gate-fixture/out.sarif", "utf8"));
             assert.strictEqual(s.version, "2.1.0");
             assert.ok(s.runs[0].results.length >= 2, "Expected >=2 SQL findings");
             console.log("GATE SELF-TEST PASS:", s.runs[0].results.length, "SARIF findings verified");
