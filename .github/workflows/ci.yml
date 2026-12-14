@@ -27,6 +27,7 @@ jobs:
           node --check run.mjs
           node --check rls_autofix.mjs
           node test_rls_autofix.mjs
+          node test_run_security.mjs
           node test_fuzz_rls.mjs
 
   self-test:
