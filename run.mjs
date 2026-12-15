@@ -36,11 +36,33 @@ export function validateApiBase(rawBase) {
   if (parsed.username || parsed.password) {
     throw new Error('api_base must not contain embedded credentials.');
   }
+  if (parsed.search || parsed.hash) {
+    throw new Error('api_base must not contain query string or fragment.');
+  }
   const isLocalTest = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalTest)) {
     throw new Error(`Refusing insecure non-HTTPS api_base: ${cleaned}`);
   }
   return cleaned;
+}
+
+export function sanitizeHeaderSecret(rawVal, name) {
+  const val = String(rawVal || '').trim();
+  if (/[\r\n\0]/.test(val)) {
+    throw new Error(`Control characters rejected in ${name}`);
+  }
+  return val;
+}
+
+export function scrubSecrets(text, secrets = []) {
+  let out = String(text == null ? '' : text);
+  for (const s of secrets) {
+    if (typeof s === 'string' && s.length >= 6) {
+      out = out.split(s).join('[REDACTED]');
+    }
+  }
+  return out
+    .replace(/\b(?:dxk?_(?:live|test)_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g, '[REDACTED]');
 }
 
 export function resolveConfinedPath(workspaceRoot, rawPath, { mustExist = false, allowDirectory = false } = {}) {
@@ -82,9 +104,17 @@ export function resolveConfinedPath(workspaceRoot, rawPath, { mustExist = false,
   return candidate;
 }
 
-export function collectFiles(target, out = [], workspaceRoot = process.cwd()) {
-  if (out.length >= 40) return out;
+export function collectFiles(target, out = [], workspaceRoot = process.cwd(), stats = null) {
+  const recordSkip = (relPath, reason, extra = {}) => {
+    if (stats && Array.isArray(stats.skipped) && stats.skipped.length < 100) {
+      stats.skipped.push({ path: String(relPath || target), reason, ...extra });
+    }
+  };
   const rootReal = fs.realpathSync(workspaceRoot);
+  if (out.length >= 40) {
+    recordSkip(target, 'file_limit_exceeded');
+    return out;
+  }
   let resolved;
   try {
     resolved = path.isAbsolute(target)
@@ -94,25 +124,46 @@ export function collectFiles(target, out = [], workspaceRoot = process.cwd()) {
           return resolveConfinedPath(rootReal, rel || '.', { mustExist: true, allowDirectory: true });
         })()
       : resolveConfinedPath(rootReal, target, { mustExist: true, allowDirectory: true });
-  } catch {
+  } catch (err) {
+    if (err && /Symlink rejected/i.test(err.message)) {
+      recordSkip(target, 'symlink_refused');
+    }
     return out;
   }
   const st = fs.lstatSync(resolved);
-  if (st.isSymbolicLink()) return out;
+  if (st.isSymbolicLink()) {
+    recordSkip(path.relative(rootReal, resolved).replace(/\\/g, '/'), 'symlink_refused');
+    return out;
+  }
   if (st.isFile()) {
-    if (st.size <= 32768 && ALLOWED_EXT.has(path.extname(resolved).toLowerCase())) {
-      const relOut = path.relative(rootReal, resolved).replace(/\\/g, '/');
-      if (!out.includes(relOut)) out.push(relOut);
+    const ext = path.extname(resolved).toLowerCase();
+    const relOut = path.relative(rootReal, resolved).replace(/\\/g, '/');
+    if (ALLOWED_EXT.has(ext)) {
+      if (st.size > 32768) {
+        recordSkip(relOut, 'exceeds_max_bytes', { bytes: st.size, limit: 32768 });
+      } else if (!out.includes(relOut)) {
+        out.push(relOut);
+      }
     }
     return out;
   }
   if (!st.isDirectory()) return out;
   for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
-    if (out.length >= 40) break;
-    if (SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
     const full = path.join(resolved, entry.name);
-    if (entry.isDirectory()) collectFiles(full, out, rootReal);
-    else if (entry.isFile()) collectFiles(full, out, rootReal);
+    const relEntry = path.relative(rootReal, full).replace(/\\/g, '/');
+    if (SKIP_DIRS.has(entry.name)) continue;
+    if (entry.isSymbolicLink()) {
+      recordSkip(relEntry, 'symlink_refused');
+      continue;
+    }
+    if (out.length >= 40) {
+      if (entry.isFile() && ALLOWED_EXT.has(path.extname(entry.name).toLowerCase())) {
+        recordSkip(relEntry, 'file_limit_exceeded');
+      }
+      continue;
+    }
+    if (entry.isDirectory()) collectFiles(full, out, rootReal, stats);
+    else if (entry.isFile()) collectFiles(full, out, rootReal, stats);
   }
   return out;
 }
@@ -128,7 +179,7 @@ export function escapeAnnotationProperty(val) {
 export function escapeMarkdownCell(val, maxLen = 280) {
   const s = String(val == null ? '' : val)
     .replace(/[\r\n\t]+/g, ' ')
-    .replace(/([\\`|<>])/g, '\\$1')
+    .replace(/([\\`|<>[\]()!])/g, '\\$1')
     .trim();
   return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
 }
@@ -205,7 +256,7 @@ function buildSarif(findings) {
   };
 }
 
-function buildReportMarkdown(summary, findings, rlsPatches, opts) {
+export function buildReportMarkdown(summary, findings, rlsPatches, opts) {
   const rows = findings.slice(0, 25).map((f) => {
     const sev = escapeMarkdownCell(String(f.severity || 'high').toUpperCase(), 16);
     const loc = escapeMarkdownCell(`${f.file}:${f.line || 1}`, 120);
@@ -214,10 +265,16 @@ function buildReportMarkdown(summary, findings, rlsPatches, opts) {
     return `| \`${sev}\` | \`${loc}\` | \`${rule}\` | ${msg} |`;
   }).join('\n');
   const patchSection = buildRlsPatchMarkdown(rlsPatches);
+  const skippedCount = Array.isArray(summary.skipped_files) ? summary.skipped_files.length : 0;
+  const truncatedCount = Array.isArray(summary.truncated_files) ? summary.truncated_files.length : 0;
+  const coverageNotice = (skippedCount > 0 || truncatedCount > 0)
+    ? `> ⚠️ **Partial scan coverage:** ${skippedCount} file(s) skipped (size/symlink/count cap) and ${truncatedCount} remote scan payload(s) truncated. Review job JSON output for exact paths.`
+    : '';
   return [
     '<!-- dexmond-gate-report -->',
     `### ${summary.total_findings === 0 ? `✅ Dexmond Security Gate v${ACTION_VERSION}: PASS` : `🚨 Dexmond Security Gate v${ACTION_VERSION}: ${summary.total_findings} Finding(s)`}`,
     `Scanned **${summary.files_scanned}** file(s) using Shield DLP v2 + SQL-Alpha/RLSGuard${opts.enableCweReview ? ' + 17-CWE Code Review' : ''}${opts.enableMcpAudit ? ' + MCP Audit' : ''}${opts.enableFirewallAudit ? ' + Sentinel Firewall Audit' : ''} (\`${opts.demoMode ? 'demo_mode' : 'live_api'}\`).`,
+    ...(coverageNotice ? ['', coverageNotice] : []),
     '',
     findings.length > 0
       ? `| Severity | Location | Rule | Details |\n|---|---|---|---|\n${rows}`
@@ -256,26 +313,33 @@ export async function upsertPrComment(summary, findings, rlsPatches, opts) {
     'User-Agent': `dexmond-gate-action/${ACTION_VERSION}`,
   };
   try {
-    const listRes = await fetch(`${base}?per_page=50`, { headers });
+    const fetchOpts = {
+      headers,
+      redirect: 'error',
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(15_000) : undefined,
+    };
+    const listRes = await fetch(`${base}?per_page=50`, fetchOpts);
     const comments = listRes.ok ? await listRes.json() : [];
-    const existing = Array.isArray(comments) ? comments.find((c) => typeof c.body === 'string' && c.body.includes(marker)) : null;
+    const existing = Array.isArray(comments)
+      ? comments.find((c) => c?.user?.type === 'Bot' && typeof c.body === 'string' && c.body.includes(marker))
+      : null;
     if (existing && Number.isInteger(existing.id)) {
       await fetch(`https://api.github.com/repos/${repo}/issues/comments/${existing.id}`, {
         method: 'PATCH',
-        headers,
+        ...fetchOpts,
         body: JSON.stringify({ body }),
       });
     } else {
-      await fetch(base, { method: 'POST', headers, body: JSON.stringify({ body }) });
+      await fetch(base, { method: 'POST', ...fetchOpts, body: JSON.stringify({ body }) });
     }
   } catch (err) {
-    console.warn('Warning: could not post PR comment:', err.message);
+    console.warn('Warning: could not post PR comment:', scrubSecrets(err.message, [opts.githubToken]));
   }
 }
 
 async function main() {
   const WORKSPACE_ROOT = process.env.GITHUB_WORKSPACE || process.cwd();
-  const API_KEY = process.env.DEXMOND_API_KEY || '';
+  const API_KEY = sanitizeHeaderSecret(process.env.DEXMOND_API_KEY || '', 'DEXMOND_API_KEY');
   const API_BASE = validateApiBase(process.env.DEXMOND_API_BASE || 'https://dexmond.com');
   const SCAN_PATHS = (process.env.DEXMOND_SCAN_PATHS || '.').split(',').map((s) => s.trim()).filter(Boolean);
   const ENABLE_CWE_REVIEW = (process.env.DEXMOND_ENABLE_CWE_REVIEW || 'true') !== 'false';
@@ -285,7 +349,7 @@ async function main() {
   const FAIL_ON_FINDINGS = (process.env.DEXMOND_FAIL_ON_FINDINGS || 'true') !== 'false';
   const SARIF_OUTPUT = (process.env.DEXMOND_SARIF_OUTPUT || 'dexmond-gate.sarif').trim();
   const RLS_PATCH_OUTPUT = (process.env.DEXMOND_RLS_PATCH_OUTPUT || 'dexmond-rls-autofix.sql').trim();
-  const GITHUB_TOKEN = process.env.DEXMOND_GITHUB_TOKEN || '';
+  const GITHUB_TOKEN = sanitizeHeaderSecret(process.env.DEXMOND_GITHUB_TOKEN || '', 'DEXMOND_GITHUB_TOKEN');
   const DEMO_MODE = (process.env.DEXMOND_DEMO_MODE || 'false') === 'true';
 
   if (!API_KEY && !DEMO_MODE) {
@@ -301,21 +365,25 @@ async function main() {
     : '';
 
   async function dexCall(service, operation, input) {
+    const reqSignal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30_000) : undefined;
     if (DEMO_MODE) {
       const res = await fetch(`${API_BASE}/api/demo.php`, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': `dexmond-gate-action/${ACTION_VERSION}`,
         },
         body: JSON.stringify({ demo: `${service}.${operation}`, input }),
+        signal: reqSignal,
       });
       const json = await res.json();
-      if (!res.ok || !json.ok) throw new Error(json.error || `Demo HTTP ${res.status}`);
+      if (!res.ok || !json.ok) throw new Error(scrubSecrets(json.error || `Demo HTTP ${res.status}`, [API_KEY, GITHUB_TOKEN]));
       return json;
     }
     const res = await fetch(`${API_BASE}/api/v1/commerce.php`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         'X-API-Key': API_KEY,
@@ -323,14 +391,17 @@ async function main() {
         'Idempotency-Key': 'gha-' + crypto.randomBytes(10).toString('hex'),
       },
       body: JSON.stringify({ service, operation, input }),
+      signal: reqSignal,
     });
     const json = await res.json();
-    if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    if (!res.ok || !json.ok) throw new Error(scrubSecrets(json.error || `HTTP ${res.status}`, [API_KEY, GITHUB_TOKEN]));
     return json;
   }
 
   const files = [];
-  for (const p of SCAN_PATHS) collectFiles(p, files, WORKSPACE_ROOT);
+  const collectStats = { skipped: [] };
+  const truncatedFiles = [];
+  for (const p of SCAN_PATHS) collectFiles(p, files, WORKSPACE_ROOT, collectStats);
 
   const rootReal = fs.realpathSync(WORKSPACE_ROOT);
   const readConfined = (rel) => fs.readFileSync(path.join(rootReal, rel), 'utf8');
@@ -346,8 +417,14 @@ async function main() {
   if (files.length > 0) {
     // 1. Shield DLP v2
     if (DEMO_MODE) {
-      for (const f of files.slice(0, 6)) {
-        const res = await dexCall('shield', 'dlp_scan', { text: readConfined(f).slice(0, 8000), include_pii: false });
+      const dlpSlice = files.slice(0, 6);
+      for (const extra of files.slice(6)) {
+        collectStats.skipped.push({ path: extra, reason: 'demo_dlp_file_limit_exceeded' });
+      }
+      for (const f of dlpSlice) {
+        const rawText = readConfined(f);
+        if (rawText.length > 8000) truncatedFiles.push({ path: f, engine: 'shield.dlp_scan', bytes: rawText.length, limit: 8000 });
+        const res = await dexCall('shield', 'dlp_scan', { text: rawText.slice(0, 8000), include_pii: false });
         const list = res.data?.findings || [];
         if (list.length > 0) dlpHighRiskItems++;
         for (const item of list) {
@@ -364,7 +441,11 @@ async function main() {
         }
       }
     } else {
-      const dlpItems = files.slice(0, 50).map((f) => ({ id: f, text: readConfined(f).slice(0, 8000) }));
+      const dlpItems = files.slice(0, 50).map((f) => {
+        const rawText = readConfined(f);
+        if (rawText.length > 8000) truncatedFiles.push({ path: f, engine: 'shield.dlp_batch', bytes: rawText.length, limit: 8000 });
+        return { id: f, text: rawText.slice(0, 8000) };
+      });
       const dlpRes = await dexCall('shield', 'dlp_batch', { items: dlpItems, include_pii: false });
       dlpHighRiskItems = Number(dlpRes.data?.high_risk_items || 0);
       for (const itemRes of dlpRes.data?.results || []) {
@@ -385,12 +466,17 @@ async function main() {
     }
 
     // 2. SQL-Alpha v2 + Deterministic Supabase/PostgreSQL RLS Auto-Fix Patch Engine
-    const sqlFiles = files.filter((x) => x.toLowerCase().endsWith('.sql')).slice(0, 15);
+    const allSqlFiles = files.filter((x) => x.toLowerCase().endsWith('.sql'));
+    const sqlFiles = allSqlFiles.slice(0, 15);
+    for (const extra of allSqlFiles.slice(15)) {
+      collectStats.skipped.push({ path: extra, reason: 'sql_file_limit_exceeded' });
+    }
     for (const f of sqlFiles) {
-      const sqlContent = readConfined(f).slice(0, 16000);
+      const sqlRaw = readConfined(f);
       let fileHasRlsAutofix = false;
       if (ENABLE_RLS_AUTOFIX) {
-        const localRls = analyzeSqlRlsAutofix(sqlContent, f);
+        // Local RLSGuard analyzes the full untruncated SQL file so padding cannot hide later tables/functions.
+        const localRls = analyzeSqlRlsAutofix(sqlRaw, f);
         if (localRls.findings.length > 0) {
           fileHasRlsAutofix = true;
           sqlFailures++;
@@ -398,7 +484,10 @@ async function main() {
           rlsPatches.push(...localRls.patches);
         }
       }
-      const aud = await dexCall('sqlalpha', 'audit', { sql: sqlContent });
+      if (sqlRaw.length > 16000) {
+        truncatedFiles.push({ path: f, engine: 'sqlalpha.audit', bytes: sqlRaw.length, limit: 16000 });
+      }
+      const aud = await dexCall('sqlalpha', 'audit', { sql: sqlRaw.slice(0, 16000) });
       if (aud.data?.safe_for_execution === false) {
         if (!fileHasRlsAutofix) sqlFailures++;
         for (const sf of aud.data?.findings || []) {
@@ -420,10 +509,19 @@ async function main() {
 
     // 3. 17-CWE Static Code Security Review
     if (ENABLE_CWE_REVIEW) {
-      const codeFiles = files.filter((x) => CODE_EXT.has(path.extname(x).toLowerCase())).slice(0, DEMO_MODE ? 3 : 10);
+      const allCodeFiles = files.filter((x) => CODE_EXT.has(path.extname(x).toLowerCase()));
+      const codeCap = DEMO_MODE ? 3 : 10;
+      const codeFiles = allCodeFiles.slice(0, codeCap);
+      for (const extra of allCodeFiles.slice(codeCap)) {
+        collectStats.skipped.push({ path: extra, reason: 'cwe_file_limit_exceeded' });
+      }
       for (const f of codeFiles) {
+        const codeRaw = readConfined(f);
+        if (codeRaw.length > 3500) {
+          truncatedFiles.push({ path: f, engine: 'ai.security_review', bytes: codeRaw.length, limit: 3500 });
+        }
         const rev = await dexCall('ai', 'security_review', {
-          code: readConfined(f).slice(0, 3500),
+          code: codeRaw.slice(0, 3500),
           language: path.extname(f).replace('.', ''),
           deep_ai_analysis: false,
         });
@@ -528,6 +626,8 @@ async function main() {
     ok: totalFindings === 0,
     action_version: ACTION_VERSION,
     files_scanned: files.length,
+    skipped_files: collectStats.skipped,
+    truncated_files: truncatedFiles,
     total_findings: totalFindings,
     dlp_high_risk_items: dlpHighRiskItems,
     sql_audit_failures: sqlFailures,
@@ -555,7 +655,7 @@ async function main() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   main().catch((err) => {
-    console.error('Dexmond Security Gate error:', err.message);
+    console.error('Dexmond Security Gate error:', scrubSecrets(err.message, [process.env.DEXMOND_API_KEY, process.env.DEXMOND_GITHUB_TOKEN]));
     process.exit(1);
   });
 }

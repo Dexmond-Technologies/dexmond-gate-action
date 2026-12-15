@@ -98,4 +98,70 @@ assert.equal(clean.findings.length, 0, `Expected 0 findings on hardened SQL, got
 assert.equal(clean.patches.length, 0);
 assert.equal(buildRlsPatchMarkdown(clean.patches), '');
 
-console.log('RLS_AUTOFIX_PASS: 6/6 vulnerable rules + line-accurate SQL patches verified, 0/0 false positives on hardened migration');
+// 3. GATE-1 attacker test: multiline SQLi in quoted policy name + Markdown fence/HTML breakout
+const sqliPolicy = `
+CREATE POLICY "evil
+GRANT ALL ON public.invoices TO PUBLIC; --\`\`\`
+<script>alert(1)</script>"
+  ON public.invoices
+  FOR SELECT
+  USING (true);
+`;
+const sqliRes = analyzeSqlRlsAutofix(sqliPolicy, 'evil/```<img src=x>.sql');
+assert.ok(sqliRes.findings.some((f) => f.ruleId === 'DEXMOND_RLS_PERMISSIVE_TRUE'));
+const consolidatedSqli = buildConsolidatedSqlPatch(sqliRes.patches);
+// Ensure injected GRANT statement never starts on its own uncommented SQL line
+for (const line of consolidatedSqli.split('\n')) {
+  assert.ok(!/^\s*GRANT\s+ALL\b/i.test(line), `SQLi line broke out into standalone SQL: ${line}`);
+}
+const mdSqli = buildRlsPatchMarkdown(sqliRes.patches);
+assert.ok(mdSqli.includes('````sql'), 'Must widen SQL fence when patch content contains triple backticks');
+const headingLines = mdSqli.split('\n').filter((l) => l.startsWith('####'));
+assert.ok(headingLines.length >= 1);
+for (const h of headingLines) {
+  assert.ok(!h.includes('<img'), 'Must HTML-escape raw img tags in patch heading');
+  assert.ok(!h.includes('<script>'), 'Must HTML-escape raw script tags in patch heading');
+}
+assert.ok(headingLines.some((h) => h.includes('&lt;script&gt;')));
+
+// 4. GATE-2 attacker tests: post-body SECURITY DEFINER + single-quoted functions + body-text non-FP
+const postBodyDefinerSql = `
+CREATE OR REPLACE FUNCTION public.sq_first()
+RETURNS integer
+AS 'SELECT 1;'
+LANGUAGE sql
+SECURITY DEFINER;
+
+CREATE OR REPLACE FUNCTION public.post_dollar_definer(uid uuid)
+RETURNS void
+AS $body$
+  SELECT 1;
+$body$
+LANGUAGE sql
+SECURITY DEFINER;
+
+CREATE OR REPLACE FUNCTION public.post_hardened(uid uuid)
+RETURNS void
+AS $$
+  SELECT 1;
+$$
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = '';
+
+CREATE OR REPLACE FUNCTION public.body_mentions_definer()
+RETURNS text
+AS $$
+  SELECT 'SECURITY DEFINER is just text inside a literal body';
+$$
+LANGUAGE sql;
+`;
+const postRes = analyzeSqlRlsAutofix(postBodyDefinerSql, 'migrations/post_definer.sql');
+const postSigs = postRes.findings.map((f) => f.message);
+assert.equal(postRes.findings.length, 2, `Expected exactly 2 post-body SECURITY DEFINER findings, got: ${JSON.stringify(postSigs)}`);
+assert.ok(postSigs.some((m) => m.includes('public.sq_first()')), 'Must detect single-quoted post-body SECURITY DEFINER');
+assert.ok(postSigs.some((m) => m.includes('public.post_dollar_definer(uid uuid)')), 'Must detect dollar-quoted post-body SECURITY DEFINER');
+assert.ok(!postSigs.some((m) => m.includes('public.post_hardened')), 'Must not flag post-body SECURITY DEFINER with SET search_path');
+assert.ok(!postSigs.some((m) => m.includes('public.body_mentions_definer')), 'Must not flag SECURITY DEFINER text inside quoted body');
+
+console.log('RLS_AUTOFIX_PASS: 6/6 vulnerable rules + GATE-1 SQLi/fence + GATE-2 post-body SECURITY DEFINER + 0% FP verified');
