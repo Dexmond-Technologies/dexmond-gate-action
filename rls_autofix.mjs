@@ -17,7 +17,7 @@ const CREATE_TABLE_RE = /\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS
 const POLICY_HEADER_RE = /\bCREATE\s+POLICY\s+(?:"([^"]+)"|([a-zA-Z0-9_]+))\s+ON\s+([a-zA-Z0-9_."]+)/gi;
 const GRANT_HEADER_RE = /\bGRANT\s+ALL(?:\s+PRIVILEGES)?\s+ON\s+(?:TABLE\s+)?([a-zA-Z0-9_."]+)\s+TO\b/gi;
 const FN_HEADER_RE = /\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-zA-Z0-9_."]+)\s*\(/gi;
-const DOLLAR_TAG_RE = /\$[a-zA-Z0-9_]*\$/g;
+const DOLLAR_TAG_STICKY_RE = /\$[A-Za-z0-9_]*\$/y;
 const COPY_PROG_RE = /\b(?:FROM|TO)\s+PROGRAM\b/gi;
 
 const SQL_TOKEN_OR_COMMENT_RE = /'[^']*(?:'|$)|"[^"]*(?:"|$)|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g;
@@ -73,6 +73,93 @@ function normalizeTableRef(raw) {
 function shortTableName(qualified) {
   const parts = qualified.split('.');
   return parts[parts.length - 1];
+}
+
+function sanitizeSqlIdentPart(raw) {
+  return String(raw || '').replace(/[\r\n\t\0]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function quoteSqlIdentifier(raw) {
+  const singleLine = sanitizeSqlIdentPart(raw);
+  return `"${singleLine.replace(/"/g, '""')}"`;
+}
+
+function escapeMdInline(raw) {
+  return String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/([\\`*_[\]()|!#])/g, '\\$1');
+}
+
+function safeSqlFence(sql) {
+  const matches = String(sql || '').match(/`+/g) || [];
+  const maxTicks = matches.reduce((m, s) => Math.max(m, s.length), 2);
+  return '`'.repeat(Math.max(3, maxTicks + 1));
+}
+
+function findStatementEndSkippingQuoted(src, startIdx) {
+  let i = startIdx;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === ';') return i;
+    if (ch === "'") {
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === "'" && src[i + 1] === "'") { i += 2; continue; }
+        if (src[i] === "'") { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '$') {
+      DOLLAR_TAG_STICKY_RE.lastIndex = i;
+      const m = DOLLAR_TAG_STICKY_RE.exec(src);
+      if (m) {
+        const tag = m[0];
+        const closeIdx = src.indexOf(tag, i + tag.length);
+        if (closeIdx === -1) return src.length;
+        i = closeIdx + tag.length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return src.length;
+}
+
+function stripQuotedFunctionBodies(stmt) {
+  let out = '';
+  let i = 0;
+  while (i < stmt.length) {
+    const ch = stmt[i];
+    if (ch === "'") {
+      out += ' ';
+      i += 1;
+      while (i < stmt.length) {
+        if (stmt[i] === "'" && stmt[i + 1] === "'") { i += 2; continue; }
+        if (stmt[i] === "'") { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '$') {
+      DOLLAR_TAG_STICKY_RE.lastIndex = i;
+      const m = DOLLAR_TAG_STICKY_RE.exec(stmt);
+      if (m) {
+        out += ' ';
+        const tag = m[0];
+        const closeIdx = stmt.indexOf(tag, i + tag.length);
+        if (closeIdx === -1) break;
+        i = closeIdx + tag.length;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 /**
@@ -168,7 +255,8 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
     if (semiIdx === -1) break;
     POLICY_HEADER_RE.lastIndex = semiIdx + 1;
 
-    const policyName = (pm[1] || pm[2] || 'policy').trim();
+    const policyName = sanitizeSqlIdentPart(pm[1] || pm[2] || 'policy') || 'policy';
+    const quotedPolicy = quoteSqlIdentifier(policyName);
     const tbl = normalizeTableRef(pm[3]);
     const clause = clean.slice(headerEnd, semiIdx);
     const hasPermissiveUsing = PERMISSIVE_USING_RE.test(clause);
@@ -177,8 +265,8 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
 
     const line = getLine(pm.index);
     const sqlFix = [
-      `DROP POLICY IF EXISTS "${policyName}" ON ${tbl};`,
-      `CREATE POLICY "${policyName}"`,
+      `DROP POLICY IF EXISTS ${quotedPolicy} ON ${tbl};`,
+      `CREATE POLICY ${quotedPolicy}`,
       `  ON ${tbl}`,
       `  FOR ALL`,
       `  TO authenticated`,
@@ -197,7 +285,7 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
       sqlFix,
       message: `Permissive RLS policy "${policyName}" on ${tbl} allows unrestricted access via USING(true) or WITH CHECK(true).`,
     });
-    patches.push({ file: filePath, line, ruleId: 'DEXMOND_RLS_PERMISSIVE_TRUE', title: `Tighten permissive policy "${policyName}" on ${tbl}`, sql: sqlFix });
+    patches.push({ file: filePath, line, ruleId: 'DEXMOND_RLS_PERMISSIVE_TRUE', title: `Tighten permissive policy ${quotedPolicy} on ${tbl}`, sql: sqlFix });
   }
 
   // 4. Detect GRANT ALL ... TO anon / PUBLIC (linear scan, ReDoS-safe)
@@ -229,7 +317,7 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
     patches.push({ file: filePath, line, ruleId: 'DEXMOND_RLS_ANON_GRANT', title: `Revoke anon/PUBLIC grants on ${tbl}`, sql: sqlFix });
   }
 
-  // 5. Detect SECURITY DEFINER functions missing SET search_path (linear scan, ReDoS-safe)
+  // 5. Detect SECURITY DEFINER functions missing SET search_path (handles pre-body AND post-body PostgreSQL syntax)
   FN_HEADER_RE.lastIndex = 0;
   let fm;
   while ((fm = FN_HEADER_RE.exec(clean)) !== null) {
@@ -237,19 +325,22 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
     const closeParenIdx = clean.indexOf(')', openParenIdx + 1);
     if (closeParenIdx === -1) break;
 
-    DOLLAR_TAG_RE.lastIndex = closeParenIdx + 1;
-    const dollarMatch = DOLLAR_TAG_RE.exec(clean);
-    if (!dollarMatch) break;
+    const stmtEnd = findStatementEndSkippingQuoted(clean, closeParenIdx + 1);
+    FN_HEADER_RE.lastIndex = Math.min(clean.length, stmtEnd + 1);
+    const afterArgsRaw = clean.slice(closeParenIdx + 1, stmtEnd);
+    const outerAttributes = stripQuotedFunctionBodies(afterArgsRaw);
 
-    const headerSegment = clean.slice(closeParenIdx + 1, dollarMatch.index);
-    FN_HEADER_RE.lastIndex = dollarMatch.index + dollarMatch[0].length;
+    if (!SECURITY_DEFINER_RE.test(outerAttributes)) continue;
+    if (SET_SEARCH_PATH_RE.test(outerAttributes)) continue;
 
-    if (!SECURITY_DEFINER_RE.test(headerSegment)) continue;
-    if (SET_SEARCH_PATH_RE.test(headerSegment)) continue;
-
-    const fnSig = `${fm[1]}${clean.slice(openParenIdx, closeParenIdx + 1)}`.replace(/\s+/g, ' ').trim();
+    const rawArgs = clean.slice(openParenIdx, closeParenIdx + 1).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const safeArgs = /^[(),\sA-Za-z0-9_.\[\]"'-]*$/.test(rawArgs) ? rawArgs : '()';
+    const fnName = sanitizeSqlIdentPart(fm[1]);
+    const fnSig = `${fnName}${safeArgs}`;
     const line = getLine(fm.index);
-    const sqlFix = `ALTER FUNCTION ${fnSig} SET search_path = '';`;
+    const sqlFix = safeArgs === rawArgs
+      ? `ALTER FUNCTION ${fnSig} SET search_path = '';`
+      : `-- Review signature and run: ALTER FUNCTION ${fnName}(...) SET search_path = '';`;
     findings.push({
       engine: 'rlsguard.autofix',
       file: filePath,
@@ -297,12 +388,15 @@ export function analyzeSqlRlsAutofix(sql, filePath = 'migration.sql') {
  */
 export function buildRlsPatchMarkdown(patches) {
   if (!Array.isArray(patches) || patches.length === 0) return '';
-  const blocks = patches.slice(0, 15).map((p) => [
-    `#### \`${p.ruleId}\` — ${p.title} (\`${p.file}:${p.line}\`)`,
-    '```sql',
-    p.sql,
-    '```',
-  ].join('\n'));
+  const blocks = patches.slice(0, 15).map((p) => {
+    const fence = safeSqlFence(p.sql);
+    return [
+      `#### \`${escapeMdInline(p.ruleId)}\` — ${escapeMdInline(p.title)} (\`${escapeMdInline(p.file)}:${Number(p.line) || 1}\`)`,
+      `${fence}sql`,
+      String(p.sql || ''),
+      fence,
+    ].join('\n');
+  });
   return [
     '<details open>',
     `<summary><strong>🛠️ RLSGuard Auto-Fix SQL Patches (${patches.length} ready-to-apply migration fix${patches.length === 1 ? '' : 'es'})</strong></summary>`,
@@ -323,6 +417,11 @@ export function buildConsolidatedSqlPatch(patches) {
     'BEGIN;',
     '',
   ];
-  const body = patches.map((p) => `-- [${p.ruleId}] ${p.file}:${p.line} — ${p.title}\n${p.sql}\n`);
+  const body = patches.map((p) => {
+    const safeTitle = sanitizeSqlIdentPart(p.title);
+    const safeFile = sanitizeSqlIdentPart(p.file);
+    const safeRule = sanitizeSqlIdentPart(p.ruleId);
+    return `-- [${safeRule}] ${safeFile}:${Number(p.line) || 1} — ${safeTitle}\n${p.sql}\n`;
+  });
   return [...header, ...body, 'COMMIT;', ''].join('\n');
 }
