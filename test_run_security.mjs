@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   validateApiBase,
+  sanitizeHeaderSecret,
+  scrubSecrets,
   resolveConfinedPath,
   collectFiles,
   formatAnnotationLine,
@@ -17,6 +19,13 @@ assert.equal(validateApiBase('http://127.0.0.1:8080/'), 'http://127.0.0.1:8080')
 assert.throws(() => validateApiBase('http://evil.example.com'), /non-HTTPS/i);
 assert.throws(() => validateApiBase('http://169.254.169.254'), /non-HTTPS/i);
 assert.throws(() => validateApiBase('https://user:pass@dexmond.com'), /credentials/i);
+assert.throws(() => validateApiBase('https://dexmond.com?x=1'), /query string/i);
+assert.throws(() => validateApiBase('https://dexmond.com#frag'), /query string/i);
+assert.throws(() => sanitizeHeaderSecret('dx_live_abc\r\nX-Injected: 1', 'DEXMOND_API_KEY'), /Control characters/i);
+assert.equal(
+  scrubSecrets('Upstream error echoing dx_live_secret12345678 and ghs_token1234567890', ['dx_live_secret12345678']),
+  'Upstream error echoing [REDACTED] and [REDACTED]',
+);
 
 // 2. Workspace path confinement & symlink refusal
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dx-gate-sec-'));

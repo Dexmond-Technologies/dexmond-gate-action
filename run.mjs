@@ -36,11 +36,33 @@ export function validateApiBase(rawBase) {
   if (parsed.username || parsed.password) {
     throw new Error('api_base must not contain embedded credentials.');
   }
+  if (parsed.search || parsed.hash) {
+    throw new Error('api_base must not contain query string or fragment.');
+  }
   const isLocalTest = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalTest)) {
     throw new Error(`Refusing insecure non-HTTPS api_base: ${cleaned}`);
   }
   return cleaned;
+}
+
+export function sanitizeHeaderSecret(rawVal, name) {
+  const val = String(rawVal || '').trim();
+  if (/[\r\n\0]/.test(val)) {
+    throw new Error(`Control characters rejected in ${name}`);
+  }
+  return val;
+}
+
+export function scrubSecrets(text, secrets = []) {
+  let out = String(text == null ? '' : text);
+  for (const s of secrets) {
+    if (typeof s === 'string' && s.length >= 6) {
+      out = out.split(s).join('[REDACTED]');
+    }
+  }
+  return out
+    .replace(/\b(?:dxk?_(?:live|test)_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g, '[REDACTED]');
 }
 
 export function resolveConfinedPath(workspaceRoot, rawPath, { mustExist = false, allowDirectory = false } = {}) {
@@ -256,26 +278,31 @@ export async function upsertPrComment(summary, findings, rlsPatches, opts) {
     'User-Agent': `dexmond-gate-action/${ACTION_VERSION}`,
   };
   try {
-    const listRes = await fetch(`${base}?per_page=50`, { headers });
+    const fetchOpts = {
+      headers,
+      redirect: 'error',
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(15_000) : undefined,
+    };
+    const listRes = await fetch(`${base}?per_page=50`, fetchOpts);
     const comments = listRes.ok ? await listRes.json() : [];
     const existing = Array.isArray(comments) ? comments.find((c) => typeof c.body === 'string' && c.body.includes(marker)) : null;
     if (existing && Number.isInteger(existing.id)) {
       await fetch(`https://api.github.com/repos/${repo}/issues/comments/${existing.id}`, {
         method: 'PATCH',
-        headers,
+        ...fetchOpts,
         body: JSON.stringify({ body }),
       });
     } else {
-      await fetch(base, { method: 'POST', headers, body: JSON.stringify({ body }) });
+      await fetch(base, { method: 'POST', ...fetchOpts, body: JSON.stringify({ body }) });
     }
   } catch (err) {
-    console.warn('Warning: could not post PR comment:', err.message);
+    console.warn('Warning: could not post PR comment:', scrubSecrets(err.message, [opts.githubToken]));
   }
 }
 
 async function main() {
   const WORKSPACE_ROOT = process.env.GITHUB_WORKSPACE || process.cwd();
-  const API_KEY = process.env.DEXMOND_API_KEY || '';
+  const API_KEY = sanitizeHeaderSecret(process.env.DEXMOND_API_KEY || '', 'DEXMOND_API_KEY');
   const API_BASE = validateApiBase(process.env.DEXMOND_API_BASE || 'https://dexmond.com');
   const SCAN_PATHS = (process.env.DEXMOND_SCAN_PATHS || '.').split(',').map((s) => s.trim()).filter(Boolean);
   const ENABLE_CWE_REVIEW = (process.env.DEXMOND_ENABLE_CWE_REVIEW || 'true') !== 'false';
@@ -285,7 +312,7 @@ async function main() {
   const FAIL_ON_FINDINGS = (process.env.DEXMOND_FAIL_ON_FINDINGS || 'true') !== 'false';
   const SARIF_OUTPUT = (process.env.DEXMOND_SARIF_OUTPUT || 'dexmond-gate.sarif').trim();
   const RLS_PATCH_OUTPUT = (process.env.DEXMOND_RLS_PATCH_OUTPUT || 'dexmond-rls-autofix.sql').trim();
-  const GITHUB_TOKEN = process.env.DEXMOND_GITHUB_TOKEN || '';
+  const GITHUB_TOKEN = sanitizeHeaderSecret(process.env.DEXMOND_GITHUB_TOKEN || '', 'DEXMOND_GITHUB_TOKEN');
   const DEMO_MODE = (process.env.DEXMOND_DEMO_MODE || 'false') === 'true';
 
   if (!API_KEY && !DEMO_MODE) {
@@ -301,21 +328,25 @@ async function main() {
     : '';
 
   async function dexCall(service, operation, input) {
+    const reqSignal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30_000) : undefined;
     if (DEMO_MODE) {
       const res = await fetch(`${API_BASE}/api/demo.php`, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': `dexmond-gate-action/${ACTION_VERSION}`,
         },
         body: JSON.stringify({ demo: `${service}.${operation}`, input }),
+        signal: reqSignal,
       });
       const json = await res.json();
-      if (!res.ok || !json.ok) throw new Error(json.error || `Demo HTTP ${res.status}`);
+      if (!res.ok || !json.ok) throw new Error(scrubSecrets(json.error || `Demo HTTP ${res.status}`, [API_KEY, GITHUB_TOKEN]));
       return json;
     }
     const res = await fetch(`${API_BASE}/api/v1/commerce.php`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         'X-API-Key': API_KEY,
@@ -323,9 +354,10 @@ async function main() {
         'Idempotency-Key': 'gha-' + crypto.randomBytes(10).toString('hex'),
       },
       body: JSON.stringify({ service, operation, input }),
+      signal: reqSignal,
     });
     const json = await res.json();
-    if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    if (!res.ok || !json.ok) throw new Error(scrubSecrets(json.error || `HTTP ${res.status}`, [API_KEY, GITHUB_TOKEN]));
     return json;
   }
 
@@ -555,7 +587,7 @@ async function main() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   main().catch((err) => {
-    console.error('Dexmond Security Gate error:', err.message);
+    console.error('Dexmond Security Gate error:', scrubSecrets(err.message, [process.env.DEXMOND_API_KEY, process.env.DEXMOND_GITHUB_TOKEN]));
     process.exit(1);
   });
 }
