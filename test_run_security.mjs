@@ -142,3 +142,11 @@ try {
 }
 
 console.log('RUN_SECURITY_PASS: api_base HTTPS, path confinement, symlink refusal, GATE-3 coverage visibility, GATE-4 Bot-only PR upsert & markdown escaping verified');
+
+// 7. PLG CTA: appears only on demoMode or partial coverage, suppressed on clean live_api runs
+{
+  const demoMd = buildReportMarkdown({ total_findings: 0, files_scanned: 3, skipped_files: [], truncated_files: [] }, [], [], { enableCweReview: false, enableMcpAudit: false, enableFirewallAudit: false, demoMode: true });
+  assert.ok(demoMd.includes("enterprise-pilot.html?src=gate-action"), "Expected contextual Team CTA in demoMode");
+  const cleanLiveMd = buildReportMarkdown({ total_findings: 0, files_scanned: 3, skipped_files: [], truncated_files: [] }, [], [], { enableCweReview: false, enableMcpAudit: false, enableFirewallAudit: false, demoMode: false });
+  assert.ok(!cleanLiveMd.includes("enterprise-pilot.html?src=gate-action"), "Must not spam CTA on full-coverage live_api run");
+}
