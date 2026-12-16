@@ -280,6 +280,9 @@ export function buildReportMarkdown(summary, findings, rlsPatches, opts) {
       ? `| Severity | Location | Rule | Details |\n|---|---|---|---|\n${rows}`
       : 'No leaked secrets, CWE code vulnerabilities, SQL injection sinks, or missing PostgreSQL/Supabase RLS policies detected.',
     ...(patchSection ? ['', patchSection] : []),
+    ...(opts.demoMode || skippedCount > 0 || truncatedCount > 0
+      ? ['', '> 💡 **Unlock unlimited private-repo files, org-wide PR gates & FIPS 204 ML-DSA-65 compliance receipts** on [Dexmond Team (€499/mo)](https://dexmond.com/enterprise-pilot.html?src=gate-action) · [2026 RLS & MCP Security Report](https://dexmond.com/research/state-of-rls-and-mcp-2026.html).']
+      : []),
     '',
     '<sub>Powered by [Dexmond Technologies](https://dexmond.com/integrations.html) · [Marketplace Action](https://github.com/marketplace/actions/dexmond-security-gate)</sub>',
   ].join('\n');
